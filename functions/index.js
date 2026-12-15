@@ -36,11 +36,19 @@ function orderText(o) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+// Price of a cup in cents, from the cup itself or the saved order. Null when unknown.
+function priceOf(c) {
+  const ok = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 100000;
+  if (ok(c.price)) return Math.round(c.price);
+  if (c.order && ok(c.order.price)) return Math.round(c.order.price);
+  return null;
+}
+
 // One answer can hold up to 10 cups. Older answers hold a single "order".
 function cupsOf(a) {
   if (!a || a.answer !== "yes") return [];
   const raw = Array.isArray(a.cups) && a.cups.length ? a.cups : [{ order: a.order, forName: "" }];
-  return raw.slice(0, 10).filter((c) => c && c.order).map((c) => ({ order: c.order, forName: typeof c.forName === "string" ? c.forName.slice(0, 30) : "" }));
+  return raw.slice(0, 10).filter((c) => c && c.order).map((c) => ({ order: c.order, forName: typeof c.forName === "string" ? c.forName.slice(0, 30) : "", price: priceOf(c) }));
 }
 
 async function nameOf(uid) {
@@ -129,7 +137,32 @@ exports.answerChanged = onDocumentWritten({ document: "runs/{runId}/answers/{uid
   });
 });
 
-// 3. Every minute: remind people who haven't answered, and tidy up runs left open.
+// 3. Someone posts a message on a run. The buyer's messages go to everyone asked who hasn't said no;
+//    anyone else's go to the buyer and the others who said yes.
+exports.runMessage = onDocumentCreated({ document: "runs/{runId}/messages/{msgId}", secrets: [VAPID_PRIVATE_KEY] }, async (event) => {
+  const m = event.data && event.data.data();
+  if (!m || typeof m.text !== "string" || !m.text) return;
+  const { runId } = event.params;
+  const runSnap = await db.doc(`runs/${runId}`).get();
+  const run = runSnap.exists ? runSnap.data() : null;
+  if (!run || run.status !== "open") return;
+  const answers = new Map((await runSnap.ref.collection("answers").get()).docs.map((a) => [a.id, a.data().answer]));
+  const invited = (run.invited || []).filter((u) => u !== run.by);
+  const to = m.uid === run.by
+    ? invited.filter((u) => answers.get(u) !== "no")
+    : [run.by, ...invited.filter((u) => answers.get(u) === "yes")].filter((u) => u !== m.uid);
+  if (!to.length) return;
+  const who = await nameOf(m.uid);
+  const sent = await sendTo(to, {
+    title: `💬 ${who} · ${run.cafe || "coffee run"}`,
+    body: m.text.slice(0, 200),
+    url: `./#run=${runId}`,
+    tag: `msg-${runId}`,
+  });
+  logger.info("Message alerts sent", { runId, people: to.length, devices: sent });
+});
+
+// 4. Every minute: remind people who haven't answered, and tidy up runs left open.
 exports.closingReminders = onSchedule({ schedule: "every 1 minutes", timeZone: "Australia/Sydney", secrets: [VAPID_PRIVATE_KEY] }, async () => {
   const now = Date.now();
   const open = await db.collection("runs").where("status", "==", "open").get();
@@ -138,7 +171,7 @@ exports.closingReminders = onSchedule({ schedule: "every 1 minutes", timeZone: "
     // A run nobody recorded within 3 hours is recorded automatically with the yes answers.
     if (now - (r.createdAt || 0) > STALE_MS) {
       const answers = await doc.ref.collection("answers").get();
-      const orders = answers.docs.flatMap((a) => cupsOf(a.data()).map((c) => ({ uid: a.id, order: c.order, forName: c.forName })));
+      const orders = answers.docs.flatMap((a) => cupsOf(a.data()).map((c) => ({ uid: a.id, order: c.order, forName: c.forName, price: c.price })));
       await doc.ref.update(orders.length
         ? { status: "done", completedAt: now, orders, autoClosed: true }
         : { status: "cancelled", completedAt: now, autoClosed: true });
@@ -160,7 +193,7 @@ exports.closingReminders = onSchedule({ schedule: "every 1 minutes", timeZone: "
   }
 });
 
-// 4. "Send a test alert" button in the app.
+// 5. "Send a test alert" button in the app.
 exports.sendTestAlert = onCall({ secrets: [VAPID_PRIVATE_KEY] }, async (req) => {
   if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first.");
   const member = await db.doc(`members/${req.auth.uid}`).get();
