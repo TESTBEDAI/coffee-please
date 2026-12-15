@@ -49,11 +49,18 @@ function errMsg(e){
   return (e && e.message) ? e.message.replace(/^Firebase:\s*/, "") : "Something went wrong. Try again.";
 }
 
+/* ---------- money ---------- */
+const centsOk = v => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 100000) ? Math.round(v) : null;
+const money = c => (c < 0 ? "−$" : "$") + (Math.abs(c || 0) / 100).toFixed(2);
+const num = v => (typeof v === "number" && Number.isFinite(v)) ? Math.round(v) : 0;
+function parseMoney(v){ v = String(v ?? "").replace(/[$\s]/g, ""); if(!v) return null; if(!/^\d{1,4}(\.\d{0,2})?$/.test(v)) return NaN; return Math.round(parseFloat(v) * 100); }
+const moneyInput = c => c != null ? (c / 100).toFixed(2) : "";
+
 /* ---------- orders ---------- */
 function cleanOrder(o){
   if(!o || typeof o !== "object") return null;
   return { drink:str(o.drink,40) || "Flat white", size:str(o.size,12), milk:str(o.milk,20), strength:str(o.strength,20),
-    sugar:Math.max(0, Math.min(5, parseInt(o.sugar) || 0)), hot:!!o.hot, other:str(o.other,60), notes:str(o.notes,80), label:str(o.label,30) };
+    sugar:Math.max(0, Math.min(5, parseInt(o.sugar) || 0)), hot:!!o.hot, other:str(o.other,60), notes:str(o.notes,80), label:str(o.label,30), price:centsOk(o.price) };
 }
 function orderText(o){
   if(!o) return "No order";
@@ -71,11 +78,11 @@ function orderText(o){
 /* ---------- state ---------- */
 const S = {
   stage:"loading", uid:null, email:null, team:null, teamLoaded:false, me:null, meLoaded:false, invite:null,
-  members:{}, runs:[], answers:{}, tab:"run", sheet:null, alerted:new Set(), openDetails:new Set(),
+  members:{}, runs:[], answers:{}, msgs:{}, adjustments:[], tab:"run", sheet:null, alerted:new Set(), openDetails:new Set(),
   swReg:null, alerts:"checking", sound:LS.get("sound", true), pendingRun:null, linkError:"", banner:"",
 };
 let app, auth, db, fns;
-const unsubs = []; const answerSubs = new Map();
+const unsubs = []; const answerSubs = new Map(); const msgSubs = new Map();
 
 /* ---------- firebase ---------- */
 function initFirebase(){
@@ -87,7 +94,7 @@ function initFirebase(){
     connectFunctionsEmulator(fns, "127.0.0.1", 5001);
   }
 }
-function stopAll(){ unsubs.splice(0).forEach(u => { try{ u(); }catch(e){} }); answerSubs.forEach(u => { try{ u(); }catch(e){} }); answerSubs.clear(); }
+function stopAll(){ unsubs.splice(0).forEach(u => { try{ u(); }catch(e){} }); answerSubs.forEach(u => { try{ u(); }catch(e){} }); answerSubs.clear(); msgSubs.forEach(u => { try{ u(); }catch(e){} }); msgSubs.clear(); }
 function listen(ref, onNext){
   const u = onSnapshot(ref, onNext, err => { console.warn("listen failed", err); if(err.code === "permission-denied") return; S.banner = "Lost touch with the server. Close and reopen the app if this stays."; schedule(); });
   unsubs.push(u); return u;
@@ -111,15 +118,21 @@ function startTeamData(){
     S.runs = snap.docs.map(d => ({...d.data(), id:d.id})).filter(r => typeof r.by === "string");
     syncAnswerSubs(); schedule();
   }, e => console.warn(e)));
+  teamUnsubs.push(onSnapshot(query(collection(db, "adjustments"), orderBy("at", "desc"), limit(500)), snap => { S.adjustments = snap.docs.map(d => ({...d.data(), id:d.id})); schedule(); }, e => console.warn(e)));
   syncAlertsState();
 }
-function stopTeamData(){ teamUnsubs.splice(0).forEach(u => u()); answerSubs.forEach(u => u()); answerSubs.clear(); S.members = {}; S.runs = []; S.answers = {}; }
+function stopTeamData(){ teamUnsubs.splice(0).forEach(u => u()); answerSubs.forEach(u => u()); answerSubs.clear(); msgSubs.forEach(u => u()); msgSubs.clear(); S.members = {}; S.runs = []; S.answers = {}; S.msgs = {}; S.adjustments = []; }
 function syncAnswerSubs(){
   const live = new Set(openRuns().map(r => r.id));
   for(const id of live) if(!answerSubs.has(id)){
     answerSubs.set(id, onSnapshot(collection(db, "runs", id, "answers"), snap => { S.answers[id] = Object.fromEntries(snap.docs.map(d => [d.id, d.data()])); schedule(); }, e => console.warn(e)));
   }
   for(const [id, u] of answerSubs) if(!live.has(id)){ u(); answerSubs.delete(id); delete S.answers[id]; }
+  // Replies to each open run's message.
+  for(const id of live) if(!msgSubs.has(id)){
+    msgSubs.set(id, onSnapshot(query(collection(db, "runs", id, "messages"), orderBy("at"), limit(100)), snap => { S.msgs[id] = snap.docs.map(d => ({...d.data(), id:d.id})); schedule(); }, e => console.warn(e)));
+  }
+  for(const [id, u] of msgSubs) if(!live.has(id)){ u(); msgSubs.delete(id); delete S.msgs[id]; }
 }
 let inviteUnsub = null;
 function watchInvite(){ if(inviteUnsub) return; inviteUnsub = onSnapshot(doc(db, "secrets", "invite"), s => { S.invite = s.exists() ? s.data().code : null; schedule(); }, () => {}); unsubs.push(() => { inviteUnsub && inviteUnsub(); inviteUnsub = null; }); }
@@ -144,26 +157,33 @@ const MAX_CUPS = 10;
 function cupsOf(a){
   if(!a || a.answer !== "yes") return [];
   const raw = Array.isArray(a.cups) && a.cups.length ? a.cups : [{order:a.order, forName:""}];
-  return raw.slice(0, MAX_CUPS).map(c => ({order:cleanOrder(c && c.order), forName:str(c && c.forName, 30)})).filter(c => c.order);
+  return raw.slice(0, MAX_CUPS).map(c => { const order = cleanOrder(c && c.order); return {order, forName:str(c && c.forName, 30), price:centsOk(c && c.price) ?? (order ? order.price : null)}; }).filter(c => c.order);
 }
 // Every cup in a run, one entry per cup, each counted to the person who ordered it.
 function runOrders(r){
-  if(r.status === "done") return (Array.isArray(r.orders) ? r.orders : []).map(o => ({uid:str(o.uid,128), order:cleanOrder(o.order), forName:str(o.forName,30)})).filter(o => o.uid && o.order);
-  return [...new Set([r.by, ...invitedOf(r)])].flatMap(u => cupsOf(ans(r.id, u)).map(c => ({uid:u, order:c.order, forName:c.forName})));
+  if(r.status === "done") return (Array.isArray(r.orders) ? r.orders : []).map(o => { const order = cleanOrder(o.order); return {uid:str(o.uid,128), order, forName:str(o.forName,30), price:"price" in o ? centsOk(o.price) : (order ? order.price : null)}; }).filter(o => o.uid && o.order);
+  return [...new Set([r.by, ...invitedOf(r)])].flatMap(u => cupsOf(ans(r.id, u)).map(c => ({uid:u, order:c.order, forName:c.forName, price:c.price})));
 }
-const cupsText = cups => cups.map(c => (c.forName ? c.forName + ": " : "") + orderText(c.order)).join(" + ");
+const cupsText = cups => cups.map(c => (c.forName ? c.forName + ": " : "") + orderText(c.order) + (c.price ? " (" + money(c.price) + ")" : "")).join(" + ");
+const runTotal = orders => orders.reduce((a, o) => a + (o.price || 0), 0);
+const canEditRun = () => !!S.me;
 function nm(uid){ return str(S.members[uid]?.name, 40) || (uid === S.uid ? str(S.me?.name, 40) : "") || "Former member"; }
 function first(uid){ return uid === S.uid ? "You" : nm(uid).split(" ")[0]; }
 function av(uid, cls = ""){ const n = nm(uid); const ini = n.split(/\s+/).filter(Boolean).slice(0,2).map(w => w[0]).join("").toUpperCase() || "?"; return `<span class="av ${cls}" aria-hidden="true">${esc(ini)}</span>`; }
 function tally(){
-  const t = {}; const E = u => (t[u] ??= {shouts:0, given:0, received:0, lastShout:0});
+  const t = {}; const E = u => (t[u] ??= {shouts:0, given:0, received:0, givenC:0, receivedC:0, lastShout:0, adj:0});
   Object.keys(S.members).forEach(E);
   for(const r of S.runs){
     if(r.status !== "done") continue;
     const others = runOrders(r).filter(o => o.uid !== r.by);
     if(!others.length) continue;
-    const b = E(r.by); b.shouts++; b.given += others.length; b.lastShout = Math.max(b.lastShout, r.completedAt || r.createdAt || 0);
-    others.forEach(o => E(o.uid).received++);
+    const b = E(r.by); b.shouts++; b.given += others.length; b.givenC += runTotal(others); b.lastShout = Math.max(b.lastShout, r.completedAt || r.createdAt || 0);
+    others.forEach(o => { const x = E(o.uid); x.received++; x.receivedC += o.price || 0; });
+  }
+  // Manual corrections the owner has made to the tally.
+  for(const a of S.adjustments){
+    if(typeof a.uid !== "string") continue;
+    const x = E(a.uid); x.shouts += num(a.shouts); x.given += num(a.given); x.received += num(a.received); x.givenC += num(a.givenC); x.receivedC += num(a.receivedC); x.adj++;
   }
   return t;
 }
@@ -315,6 +335,7 @@ function viewRun(){
       <p class="hint">${others ? `You'll ask ${others} ${others === 1 ? "person" : "people"}. ` : `No one else has joined yet. ${isOwner() ? "Share your invite link from the Me tab." : ""} `}${n ? (n.uid === S.uid ? "By the tally, it's your shout." : `By the tally, it's ${esc(first(n.uid))}'s shout.`) : ""}</p>
     </div>`;
   }
+  h += `<div class="row" style="justify-content:center"><button class="btn ghost small" data-act="run-new">+ Record a run made outside the app</button></div>`;
   return h;
 }
 function participantPanel(r){
@@ -332,13 +353,22 @@ function participantPanel(r){
     ${r.msg ? `<p>“${esc(str(r.msg, 80))}”</p>` : ""}
     ${body}
     ${going.length ? `<p class="small muted">Also in: ${[...new Set(going.map(o => o.uid))].map(u => esc(first(u))).join(", ")}</p>` : ""}
+    ${threadHTML(r)}
   </article>`;
+}
+function threadHTML(r){
+  const msgs = (S.msgs[r.id] || []).filter(m => typeof m.text === "string" && m.text);
+  const t = ts => new Date(num(ts)).toLocaleTimeString("en-AU", {hour:"numeric", minute:"2-digit"});
+  return `<div class="thread">
+    ${msgs.length ? `<p class="eyebrow">Messages</p>` + msgs.map(m => `<div class="msg${m.uid === S.uid ? " mine-msg" : ""}">${av(m.uid, "sm")}<div class="msg-text"><b>${esc(m.uid === S.uid ? "You" : first(m.uid))}</b> <span class="small muted">${t(m.at)}</span><div>${esc(str(m.text, 200))}</div></div>${m.uid === S.uid ? `<button class="btn small ghost" data-act="msg-del" data-run="${esc(r.id)}" data-id="${esc(m.id)}" aria-label="Delete your message">✕</button>` : ""}</div>`).join("") : ""}
+    <form class="msgForm" data-run="${esc(r.id)}"><input id="msg-in-${esc(r.id)}" type="text" maxlength="200" placeholder="${r.by === S.uid ? "Send the team a message" : "Reply to " + esc(first(r.by))}" aria-label="Message"><button class="btn small" type="submit">Send</button></form>
+  </div>`;
 }
 function docketText(r, orders){
   const groups = new Map();
   orders.forEach(o => { const k = orderText(o.order); const g = groups.get(k) || {n:0, who:[]}; g.n++; const fn = nm(o.uid).split(" ")[0]; g.who.push(o.forName ? `${o.forName} (${fn})` : fn); groups.set(k, g); });
   const lines = [...groups].map(([k, g]) => `${g.n}× ${k}\n   (${g.who.join(", ")})`);
-  return `COFFEE RUN · ${r.cafe || "Café"}\n${fmtDate(r.createdAt || Date.now())}\n\n${lines.join("\n") || "No orders yet"}\n\n${orders.length} ${orders.length === 1 ? "drink" : "drinks"}`;
+  return `COFFEE RUN · ${r.cafe || "Café"}\n${fmtDate(r.createdAt || Date.now())}\n\n${lines.join("\n") || "No orders yet"}\n\n${orders.length} ${orders.length === 1 ? "drink" : "drinks"}${runTotal(orders) ? " · " + money(runTotal(orders)) : ""}`;
 }
 function hostPanel(r){
   const inv = invitedOf(r).filter(u => u !== S.uid);
@@ -360,36 +390,58 @@ function hostPanel(r){
     ${r.msg ? `<p class="small muted">Your message: “${esc(str(r.msg, 80))}”</p>` : ""}
     <div class="row"><span class="pill wait">${answered} of ${inv.length} answered</span></div>
     <div class="lines">${rows}${mineRow}</div>
+    ${threadHTML(r)}
     <hr class="tear">
     <div class="stack"><div class="row split"><p class="eyebrow">For the barista</p><button class="btn small" data-act="copy-docket" data-run="${esc(r.id)}">Copy order</button></div>
       <div class="ticket">${esc(docketText(r, orders))}</div></div>
-    <div class="row"><button class="btn primary wide" data-act="complete" data-run="${esc(r.id)}">Bought them. Record it</button><button class="btn ghost danger" data-act="cancel" data-run="${esc(r.id)}" data-confirm="Tap again to cancel">Cancel run</button></div>
+    ${runTotal(orders) ? `<div class="total"><span>Total so far</span><span>${money(runTotal(orders))}</span></div>` : ""}
+    <p class="small muted">When you record it you can check or add each cup's price.</p>
+    <div class="row"><button class="btn primary wide" data-act="run-complete" data-run="${esc(r.id)}">Bought them. Record it</button><button class="btn ghost danger" data-act="cancel" data-run="${esc(r.id)}" data-confirm="Tap again to cancel">Cancel run</button></div>
   </article>`;
 }
 function viewTally(){
   const t = tally(); const n = nextUp();
   const ids = Object.keys(S.members).sort((a,b) => (t[b].given - t[b].received) - (t[a].given - t[a].received) || nm(a).localeCompare(nm(b)));
   const any = ids.some(u => t[u].shouts);
+  const anyMoney = ids.some(u => t[u].givenC || t[u].receivedC);
+  const own = !!S.me;
+  const who = u => own
+    ? `<button class="linkbtn" data-act="tally-edit" data-uid="${esc(u)}">${av(u, "sm")}<span>${esc(u === S.uid ? "You" : nm(u))}</span>${t[u].adj ? '<span class="pill warn">adj</span>' : ""}</button>`
+    : `<div>${av(u, "sm")}<span>${esc(u === S.uid ? "You" : nm(u))}</span></div>`;
+  const cls = v => v > 0 ? "bal-pos" : v < 0 ? "bal-neg" : "";
+  const sign = v => (v > 0 ? "+" : "") + v;
+  const adjs = S.adjustments.filter(a => typeof a.uid === "string").slice(0, 30);
+  const adjText = a => [["shouts","shouts"],["given","bought"],["received","had"]].filter(([k]) => num(a[k])).map(([k, w]) => `${sign(num(a[k]))} ${w}`)
+    .concat([["givenC","$ bought"],["receivedC","$ had"]].filter(([k]) => num(a[k])).map(([k, w]) => `${num(a[k]) > 0 ? "+" : "−"}${money(Math.abs(num(a[k])))} ${w.slice(2)}`)).join(", ");
   return `<div class="card"><p class="eyebrow">Next shout</p>
     ${n ? `<div class="nextup">${av(n.uid)}<div><div class="big">${n.uid === S.uid ? "You" : esc(nm(n.uid))}</div><p class="small muted">${any ? `Has had ${n.received} ${n.received === 1 ? "coffee" : "coffees"} shouted and bought ${n.given} for others.` : "No shouts recorded yet, so anyone can start."}</p></div></div>` : `<p class="muted">The tally starts once at least two people have joined.</p>`}</div>
-  <div class="card"><div class="row split"><h3>Who's shouted</h3><span class="small muted">Bal. = bought for others − had</span></div>
+  <div class="card"><div class="row split"><h3>Cups</h3><span class="small muted">Bal. = bought for others − had</span></div>
     <div class="tablewrap"><table><thead><tr><th>Person</th><th>Shouts</th><th>Bought</th><th>Had</th><th>Bal.</th></tr></thead><tbody>
-    ${ids.map(u => { const x = t[u], bal = x.given - x.received; return `<tr class="${n && n.uid === u ? "next" : ""}"><td class="person"><div>${av(u, "sm")}<span>${esc(u === S.uid ? "You" : nm(u))}</span></div></td><td>${x.shouts}</td><td>${x.given}</td><td>${x.received}</td><td class="${bal > 0 ? "bal-pos" : bal < 0 ? "bal-neg" : ""}">${bal > 0 ? "+" : ""}${bal}</td></tr>`; }).join("")}
-    </tbody></table></div></div>`;
+    ${ids.map(u => { const x = t[u], bal = x.given - x.received; return `<tr class="${n && n.uid === u ? "next" : ""}"><td class="person">${who(u)}</td><td>${x.shouts}</td><td>${x.given}</td><td>${x.received}</td><td class="${cls(bal)}">${sign(bal)}</td></tr>`; }).join("")}
+    </tbody></table></div>
+    ${own ? `<p class="small muted">Anyone on the team can tap a name to correct that person's numbers. Corrections are listed below with who made them.</p>` : ""}</div>
+  <div class="card"><div class="row split"><h3>Dollars</h3><span class="small muted">Only cups with a price count</span></div>
+    ${anyMoney ? `<div class="tablewrap"><table><thead><tr><th>Person</th><th>Shouted</th><th>Had</th><th>Bal.</th></tr></thead><tbody>
+    ${ids.map(u => { const x = t[u], bal = x.givenC - x.receivedC; return `<tr><td class="person">${who(u)}</td><td>${money(x.givenC)}</td><td>${money(x.receivedC)}</td><td class="${cls(bal)}">${bal > 0 ? "+" : ""}${money(bal)}</td></tr>`; }).join("")}
+    </tbody></table></div>` : `<p class="small muted">No prices recorded yet. Add a usual price to your saved orders, or add prices when you record a run.</p>`}</div>
+  ${adjs.length ? `<div class="card"><h3>Corrections</h3>${adjs.map(a => `<div class="favrow"><div><b>${esc(a.uid === S.uid ? "You" : nm(a.uid))}</b> <span class="small">${esc(adjText(a) || "no change")}</span><div class="small muted">${a.note ? "“" + esc(str(a.note, 80)) + "” · " : ""}by ${esc(a.by === S.uid ? "you" : first(a.by))} · ${fmtDate(num(a.at))}</div></div>${own ? `<button class="btn small ghost danger" data-act="adj-undo" data-id="${esc(a.id)}" data-confirm="Undo?">Undo</button>` : ""}</div>`).join("")}</div>` : ""}`;
 }
 function viewHistory(){
-  const runs = S.runs.filter(r => r.status === "done" || r.status === "cancelled").slice(0, 80);
-  if(!runs.length) return `<div class="card"><h3>No coffee runs yet</h3><p class="muted">Finished runs show up here with who ordered what.</p></div>`;
-  return runs.map(r => {
-    const orders = runOrders(r);
-    const lines = orders.map(o => `<div class="hl"><span>${esc(first(o.uid))}${o.forName ? " for " + esc(o.forName) : ""}</span><span>${esc(orderText(o.order))}</span></div>`).join("");
+  const runs = S.runs.filter(r => r.status === "done" || r.status === "cancelled").sort((a, b) => (b.completedAt || b.createdAt || 0) - (a.completedAt || a.createdAt || 0)).slice(0, 100);
+  const add = `<div class="row"><button class="btn" data-act="run-new">+ Add a past run</button><span class="small muted">For runs made without the app.</span></div>`;
+  if(!runs.length) return add + `<div class="card"><h3>No coffee runs yet</h3><p class="muted">Finished runs show up here with who ordered what.</p></div>`;
+  return add + runs.map(r => {
+    const orders = runOrders(r), total = runTotal(orders);
+    const lines = orders.map(o => `<div class="hl"><span>${esc(first(o.uid))}${o.forName ? " for " + esc(o.forName) : ""}</span><span>${esc(orderText(o.order))}${o.price ? " · " + money(o.price) : ""}</span></div>`).join("");
     const cancelled = r.status === "cancelled";
+    const tags = [r.manual ? "added by hand" : "", r.autoClosed ? "recorded automatically" : "", r.editedAt ? "edited" : ""].filter(Boolean).join(" · ");
     return `<details class="run" data-id="${esc(r.id)}"${S.openDetails.has(r.id) ? " open" : ""}>
       <summary><span class="t">${esc(r.cafe || "Café")} · ${cancelled ? "cancelled" : (r.by === S.uid ? "your shout" : esc(first(r.by)) + "'s shout")}</span>
-      <span class="amt">${cancelled ? "" : orders.length + " ☕"}</span>
-      <span class="m">${fmtDate(r.completedAt || r.createdAt)}${r.autoClosed ? " · recorded automatically" : ""}</span></summary>
+      <span class="amt">${cancelled ? "" : (total ? money(total) : orders.length + " ☕")}</span>
+      <span class="m">${fmtDate(r.completedAt || r.createdAt)}${cancelled ? "" : " · " + orders.length + (orders.length === 1 ? " cup" : " cups")}${tags ? " · " + tags : ""}</span></summary>
       <div class="body">${lines || `<p class="small muted">No orders.</p>`}
-      ${isOwner() ? `<div class="row"><button class="btn small ghost danger" data-act="delete-run" data-run="${esc(r.id)}" data-confirm="Tap again to delete">Delete this run</button></div>` : ""}</div></details>`;
+      ${total ? `<div class="hl"><b>Total</b><b>${money(total)}</b></div>` : ""}
+      <div class="row">${!cancelled && canEditRun(r) ? `<button class="btn small" data-act="run-edit" data-run="${esc(r.id)}">Edit</button>` : ""}${isOwner() ? `<button class="btn small ghost danger" data-act="delete-run" data-run="${esc(r.id)}" data-confirm="Tap again to delete">Delete this run</button>` : ""}</div></div></details>`;
   }).join("");
 }
 function viewMe(){
@@ -400,7 +452,7 @@ function viewMe(){
       <div class="row"><input id="me-name" type="text" maxlength="40" value="${esc(str(m.name, 40))}" aria-label="Your name" style="flex:1"><button class="btn" type="submit">Save</button></div>
       <p class="small muted">Signed in as ${esc(S.email || "")}</p></form>
     <div class="card"><h3>Your saved orders</h3>
-      ${favs.length ? `<div>${favs.map((o, i) => `<div class="favrow"><div class="what"><b>${esc(o.label || "Order " + (i + 1))}</b><div class="small muted">${esc(orderText(o))}</div></div><div class="row"><button class="btn small" data-act="fav-edit" data-i="${i}">Edit</button><button class="btn small ghost danger" data-act="fav-del" data-i="${i}" data-confirm="Delete?">Delete</button></div></div>`).join("")}</div>` : `<p class="muted">Save your usual so saying yes takes one tap.</p>`}
+      ${favs.length ? `<div>${favs.map((o, i) => `<div class="favrow"><div class="what"><b>${esc(o.label || "Order " + (i + 1))}</b><div class="small muted">${esc(orderText(o))}${o.price ? " · " + money(o.price) : ""}</div></div><div class="row"><button class="btn small" data-act="fav-edit" data-i="${i}">Edit</button><button class="btn small ghost danger" data-act="fav-del" data-i="${i}" data-confirm="Delete?">Delete</button></div></div>`).join("")}</div>` : `<p class="muted">Save your usual so saying yes takes one tap.</p>`}
       <div class="row"><button class="btn" data-act="fav-new">Add a saved order</button></div></div>
     <div class="card"><h3>Alerts</h3>
       <p class="small">${alertsLine}</p>
@@ -460,14 +512,16 @@ function orderFormHTML(o, opts){
     <div class="grid2"><div class="field"><label for="o-strength">Strength</label>${sel("o-strength", STRENGTHS, o.strength || "Normal")}</div>
       <fieldset><legend>Sugars</legend><div class="seg">${[0,1,2,3].map(n => `<label><input type="radio" name="o-sugar" value="${n}" ${n === (o.sugar || 0) ? "checked" : ""}><span>${n}</span></label>`).join("")}</div></fieldset></div>
     <label class="check" for="o-hot"><input type="checkbox" id="o-hot" ${o.hot ? "checked" : ""}> Extra hot</label>
-    <div class="field"><label for="o-notes">Anything else</label><input id="o-notes" type="text" maxlength="80" placeholder="e.g. in a mug" value="${esc(o.notes || "")}"></div>
+    <div class="grid2"><div class="field"><label for="o-notes">Anything else</label><input id="o-notes" type="text" maxlength="80" placeholder="e.g. in a mug" value="${esc(o.notes || "")}"></div>
+      <div class="field"><label for="o-price">Usual price</label><input id="o-price" type="text" inputmode="decimal" placeholder="$0.00" value="${esc(moneyInput(o.price))}"></div></div>
     ${opts.save ? `<label class="check" for="o-save"><input type="checkbox" id="o-save" ${opts.saveChecked === false ? "" : "checked"}> Save to my orders</label>` : ""}
     <div class="field"><label for="o-label">Name it</label><input id="o-label" type="text" maxlength="30" placeholder="My usual" value="${esc(o.label || "")}"></div>
   </div>`;
 }
 function readOrderForm(){
-  const drink = $("#o-drink").value;
-  return { drink, size:document.querySelector('input[name="o-size"]:checked')?.value || "Regular", milk:$("#o-milk").value, strength:$("#o-strength").value,
+  const drink = $("#o-drink").value, price = parseMoney($("#o-price").value);
+  if(Number.isNaN(price)){ toast("Price should look like 5.50"); return null; }
+  return { drink, price, size:document.querySelector('input[name="o-size"]:checked')?.value || "Regular", milk:$("#o-milk").value, strength:$("#o-strength").value,
     sugar:parseInt(document.querySelector('input[name="o-sugar"]:checked')?.value || "0"), hot:$("#o-hot").checked,
     other: drink === "Other" ? $("#o-other").value.trim().slice(0, 60) : "", notes:$("#o-notes").value.trim().slice(0, 80), label:$("#o-label").value.trim().slice(0, 30) };
 }
@@ -487,7 +541,7 @@ function cupsSheet(){
   const n = D.cups.length;
   openSheet("cups:" + r.id, `<h2 id="sheet-title">What are you having?</h2>
     <p class="muted small">${esc(nm(r.by))} · ${esc(r.cafe || "the café")} · ${until(r.closesAt)}</p>
-    <div class="lines">${D.cups.map((c, i) => `<div class="line"><span class="av sm">${i + 1}</span><div class="what"><b>${c.forName ? "For " + esc(c.forName) : (i === 0 ? "Your cup" : "Extra cup")}</b><span>${esc(orderText(c.order))}</span></div><div class="row"><button class="btn small" data-act="cup-edit" data-i="${i}">Change</button>${n > 1 ? `<button class="btn small ghost danger" data-act="cup-remove" data-i="${i}" aria-label="Remove cup ${i + 1}">✕</button>` : ""}</div></div>`).join("")}</div>
+    <div class="lines">${D.cups.map((c, i) => `<div class="line"><span class="av sm">${i + 1}</span><div class="what"><b>${c.forName ? "For " + esc(c.forName) : (i === 0 ? "Your cup" : "Extra cup")}</b><span>${esc(orderText(c.order))}${c.order.price ? " · " + money(c.order.price) : ""}</span></div><div class="row"><button class="btn small" data-act="cup-edit" data-i="${i}">Change</button>${n > 1 ? `<button class="btn small ghost danger" data-act="cup-remove" data-i="${i}" aria-label="Remove cup ${i + 1}">✕</button>` : ""}</div></div>`).join("")}</div>
     <div class="row split"><button class="btn" data-act="cup-add" ${n >= MAX_CUPS ? "disabled" : ""}>+ Add another cup</button><span class="small muted">${n} of ${MAX_CUPS} cups</span></div>
     <div class="row"><button class="btn primary wide" data-act="cups-send" data-autofocus>Send order${n > 1 ? ` (${n} cups)` : ""}</button><button class="btn ghost" data-act="sheet-close">Back</button></div>`);
 }
@@ -512,6 +566,99 @@ function favSheet(i){
   openSheet("fav", `<h2 id="sheet-title">${o ? "Edit saved order" : "Add a saved order"}</h2>
     <form id="favForm" data-i="${i ?? ""}" class="stack" style="gap:16px">${orderFormHTML(o, {save:false})}
     <div class="row"><button class="btn primary wide" type="submit">Save</button><button class="btn ghost" type="button" data-act="sheet-close">Cancel</button></div></form>`);
+}
+
+/* ---------- recording, editing and correcting runs ---------- */
+// One form serves three jobs: add a run made without the app, edit a finished run, and record your own live run.
+let RE = null;
+const toLocalInput = ms => { const d = new Date(ms); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+function memberOptions(selected){
+  const ids = new Set(Object.keys(S.members)); if(selected) ids.add(selected);
+  return [...ids].sort((a, b) => nm(a).localeCompare(nm(b))).map(u => `<option value="${esc(u)}" ${u === selected ? "selected" : ""}>${esc(u === S.uid ? nm(u) + " (you)" : nm(u))}</option>`).join("");
+}
+const blankRow = uid => ({uid:uid || S.uid, text:"", origText:null, origOrder:null, forName:"", price:""});
+function openRunEdit(mode, r){
+  const orders = r ? runOrders(r) : [];
+  RE = {mode, runId:r ? r.id : null, by:r ? r.by : S.uid, cafe:r ? (r.cafe || "") : "", when:mode === "complete" ? Date.now() : (r ? (r.completedAt || r.createdAt || Date.now()) : Date.now()),
+    rows:orders.map(o => ({uid:o.uid, text:orderText(o.order), origText:orderText(o.order), origOrder:o.order, forName:o.forName || "", price:moneyInput(o.price)}))};
+  if(!RE.rows.length) RE.rows.push(blankRow());
+  const title = {new:"Add a past run", edit:"Edit this run", complete:"Record your run"}[mode];
+  openSheet("runedit", `<h2 id="sheet-title">${title}</h2>
+    ${mode === "complete" ? `<p class="small muted">Check the cups and add prices if you like. Prices are optional.</p>` : mode === "new" ? `<p class="small muted">For a shout that happened without the app. It counts in the tally like any other run, and nobody gets an alert.</p>` : ""}
+    <form id="runEditForm" class="stack" style="gap:14px">
+      ${mode !== "complete" ? `<div class="grid2"><div class="field"><label for="re-by">Who bought?</label><select id="re-by">${memberOptions(RE.by)}</select></div>
+        <div class="field"><label for="re-when">When</label><input id="re-when" type="datetime-local" value="${toLocalInput(RE.when)}"></div></div>
+        <div class="field"><label for="re-cafe">Where</label><input id="re-cafe" type="text" maxlength="60" placeholder="Café name" value="${esc(RE.cafe)}"></div>` : ""}
+      <div class="stack"><p class="lbl">Cups</p><div id="re-rows" class="stack">${rowsHTML()}</div></div>
+      <div class="row"><button type="button" class="btn small" data-act="re-add">+ Add a cup</button><button type="button" class="btn small" data-act="re-everyone">+ One for everyone</button></div>
+      <div class="total"><span>Total</span><span id="re-total">${money(reTotal())}</span></div>
+      <div class="row"><button class="btn primary wide" type="submit">${mode === "complete" ? "Record it" : "Save"}</button><button class="btn ghost" type="button" data-act="sheet-close">Cancel</button></div>
+    </form>`);
+}
+function rowsHTML(){
+  return RE.rows.map((r, i) => `<div class="re-row"><select class="re-uid" aria-label="Who had cup ${i + 1}">${memberOptions(r.uid)}</select>
+    <input class="re-price" type="text" inputmode="decimal" placeholder="$0.00" value="${esc(r.price)}" aria-label="Cup ${i + 1} price">
+    <button type="button" class="btn small ghost danger re-del" data-act="re-remove" data-i="${i}" aria-label="Remove cup ${i + 1}">✕</button>
+    <input class="re-what" type="text" maxlength="60" placeholder="What (e.g. Large flat white)" value="${esc(r.text)}" aria-label="What cup ${i + 1} was">
+    <input class="re-for" type="text" maxlength="30" placeholder="For (optional)" value="${esc(r.forName)}" aria-label="Who cup ${i + 1} was for"></div>`).join("");
+}
+function syncRows(){
+  document.querySelectorAll("#re-rows .re-row").forEach((el, i) => { const r = RE.rows[i]; if(!r) return;
+    r.uid = el.querySelector(".re-uid").value; r.text = el.querySelector(".re-what").value; r.forName = el.querySelector(".re-for").value; r.price = el.querySelector(".re-price").value; });
+  const by = $("#re-by"); if(by) RE.by = by.value;
+  const c = $("#re-cafe"); if(c) RE.cafe = c.value;
+  const w = $("#re-when"); if(w && w.value){ const t = new Date(w.value).getTime(); if(Number.isFinite(t)) RE.when = t; }
+}
+function reTotal(){ return RE.rows.reduce((a, r) => { const p = parseMoney(r.price); return a + (Number.isFinite(p) ? p : 0); }, 0); }
+function refreshRows(){ $("#re-rows").innerHTML = rowsHTML(); $("#re-total").textContent = money(reTotal()); }
+async function saveRunEdit(){
+  syncRows();
+  const rows = RE.rows.filter(r => r.uid);
+  if(!rows.length) return toast("Add at least one cup");
+  if(rows.length > 60) return toast("A run can hold up to 60 cups");
+  const orders = [];
+  for(const [i, r] of rows.entries()){
+    const price = parseMoney(r.price);
+    if(Number.isNaN(price)) return toast(`Check the price on cup ${i + 1}. Use a number like 5.50`);
+    const text = r.text.trim().slice(0, 60) || "Coffee";
+    const base = (r.origOrder && text === r.origText) ? {...r.origOrder} : {drink:"Other", size:"", milk:"", strength:"", sugar:0, hot:false, other:text, notes:"", label:""};
+    base.price = price;
+    orders.push({uid:r.uid, order:cleanOrder(base), forName:r.forName.trim().slice(0, 30), price});
+  }
+  const cafe = RE.cafe.trim().slice(0, 60), when = Number.isFinite(RE.when) ? RE.when : Date.now();
+  let ok;
+  if(RE.mode === "new") ok = await write(() => setDoc(doc(collection(db, "runs")), {by:RE.by, cafe, status:"done", createdAt:when, completedAt:when, orders, manual:true, recordedBy:S.uid, invited:[], reminded:true}), "Run added to the tally");
+  else if(RE.mode === "edit") ok = await write(() => updateDoc(doc(db, "runs", RE.runId), {by:RE.by, cafe, completedAt:when, orders, editedBy:S.uid, editedAt:Date.now()}), "Run updated");
+  else ok = await write(() => updateDoc(doc(db, "runs", RE.runId), {status:"done", completedAt:Date.now(), orders}), "Shout recorded. Nice one");
+  if(ok){ RE = null; closeSheet(); }
+}
+function tallySheet(uid){
+  const x = tally()[uid] || {shouts:0, given:0, received:0, givenC:0, receivedC:0};
+  const whose = uid === S.uid ? "your" : esc(nm(uid)) + "'s";
+  openSheet("tally", `<h2 id="sheet-title">Correct ${whose} tally</h2>
+    <p class="small muted">Change any number to what it should be. The difference is saved as a correction, listed on the Tally screen, which you can undo.</p>
+    <form id="tallyForm" data-uid="${esc(uid)}" class="stack" style="gap:14px">
+      <div class="grid3">
+        <div class="field"><label for="t-shouts">Shouts</label><input id="t-shouts" type="text" inputmode="numeric" value="${x.shouts}"></div>
+        <div class="field"><label for="t-given">Cups bought</label><input id="t-given" type="text" inputmode="numeric" value="${x.given}"></div>
+        <div class="field"><label for="t-received">Cups had</label><input id="t-received" type="text" inputmode="numeric" value="${x.received}"></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label for="t-givenc">$ shouted</label><input id="t-givenc" type="text" inputmode="decimal" value="${moneyInput(x.givenC)}"></div>
+        <div class="field"><label for="t-receivedc">$ had</label><input id="t-receivedc" type="text" inputmode="decimal" value="${moneyInput(x.receivedC)}"></div>
+      </div>
+      <div class="field"><label for="t-note">Reason <span class="muted">(optional)</span></label><input id="t-note" type="text" maxlength="80" placeholder="e.g. Shouts from before we used the app"></div>
+      <div class="row"><button class="btn primary wide" type="submit">Save correction</button><button class="btn ghost" type="button" data-act="sheet-close">Cancel</button></div>
+    </form>`);
+}
+async function saveTally(f){
+  const uid = f.dataset.uid, x = tally()[uid] || {shouts:0, given:0, received:0, givenC:0, receivedC:0};
+  const int = id => { const v = $(id).value.trim(); return /^\d{1,5}$/.test(v) ? parseInt(v) : NaN; };
+  const want = {shouts:int("#t-shouts"), given:int("#t-given"), received:int("#t-received"), givenC:parseMoney($("#t-givenc").value) ?? 0, receivedC:parseMoney($("#t-receivedc").value) ?? 0};
+  if(Object.values(want).some(Number.isNaN)) return toast("Use whole numbers for cups and shouts, and amounts like 12.50 for dollars");
+  const d = Object.fromEntries(Object.keys(want).map(k => [k, want[k] - x[k]]));
+  if(Object.values(d).every(v => v === 0)) return toast("Nothing changed");
+  if(await write(() => setDoc(doc(collection(db, "adjustments")), {uid, ...d, note:$("#t-note").value.trim().slice(0, 80), by:S.uid, at:Date.now()}), "Tally corrected")) closeSheet();
 }
 
 /* ---------- alerts on this device ---------- */
@@ -586,11 +733,6 @@ document.addEventListener("visibilitychange", () => { if(document.visibilityStat
 async function write(fn, ok){ try{ await fn(); if(ok) toast(ok); return true; }catch(e){ console.warn(e); toast(errMsg(e)); return false; } }
 const memberRef = () => doc(db, "members", S.uid);
 async function setAnswer(runId, val){ const ref = doc(db, "runs", runId, "answers", S.uid); if(val) await setDoc(ref, {...val, at:Date.now()}); else await deleteDoc(ref); }
-async function completeRun(r){
-  const orders = runOrders(r).map(o => ({uid:o.uid, order:o.order, forName:o.forName || ""}));
-  if(!orders.length) return toast("No orders yet. Cancel the run instead if nobody wants one.");
-  await write(() => updateDoc(doc(db, "runs", r.id), {status:"done", completedAt:Date.now(), orders}), "Shout recorded. Nice one");
-}
 
 /* ---------- sign-in ---------- */
 function inviteFromHash(){ try{ return new URLSearchParams(location.hash.slice(1)).get("join") || ""; }catch(e){ return ""; } }
@@ -636,7 +778,15 @@ document.addEventListener("click", async e => {
     case "no": if(run){ closeSheet(); await write(() => setAnswer(run.id, {answer:"no", order:null}), "No worries"); } break;
     case "drop": if(run) await write(() => setAnswer(run.id, null), "You're out of this run"); break;
     case "copy-docket": if(run) copy(docketText(run, runOrders(run))); break;
-    case "complete": if(run) await completeRun(run); break;
+    case "run-complete": if(run){ if(!runOrders(run).length){ toast("No orders yet. Cancel the run instead if nobody wants one."); break; } openRunEdit("complete", run); } break;
+    case "run-new": openRunEdit("new", null); break;
+    case "run-edit": if(run) openRunEdit("edit", run); break;
+    case "re-add": { if(!RE) break; syncRows(); if(RE.rows.length >= 60) break; const have = new Set(RE.rows.map(r => r.uid)); const next = Object.keys(S.members).find(u => !have.has(u)); RE.rows.push(blankRow(next)); refreshRows(); break; }
+    case "re-everyone": { if(!RE) break; syncRows(); RE.rows = RE.rows.filter(r => r.text.trim() || r.price.trim() || r.forName.trim()); const have = new Set(RE.rows.map(r => r.uid)); Object.keys(S.members).sort((a, b) => nm(a).localeCompare(nm(b))).forEach(u => { if(!have.has(u) && RE.rows.length < 60) RE.rows.push(blankRow(u)); }); if(!RE.rows.length) RE.rows.push(blankRow()); refreshRows(); break; }
+    case "re-remove": { if(!RE) break; syncRows(); RE.rows.splice(parseInt(el.dataset.i), 1); if(!RE.rows.length) RE.rows.push(blankRow()); refreshRows(); break; }
+    case "msg-del": if(run) await write(() => deleteDoc(doc(db, "runs", run.id, "messages", el.dataset.id)), "Message deleted"); break;
+    case "tally-edit": tallySheet(el.dataset.uid); break;
+    case "adj-undo": await write(() => deleteDoc(doc(db, "adjustments", el.dataset.id)), "Correction undone"); break;
     case "cancel": if(run) await write(() => updateDoc(doc(db, "runs", run.id), {status:"cancelled", completedAt:Date.now()}), "Run cancelled"); break;
     case "delete-run": if(run) await write(() => deleteDoc(doc(db, "runs", run.id)), "Run deleted"); break;
     case "enable-alerts": enableAlerts(); break;
@@ -656,6 +806,9 @@ document.addEventListener("change", e => {
   if(t.id === "me-notify") write(() => updateDoc(memberRef(), {notifyAnswers:t.checked}), t.checked ? "You'll be alerted as people answer" : "No alerts for answers");
   if(t.name === "pick"){ const n = $("#newOrder"); if(n) n.hidden = t.value !== "new"; }
   if(t.id === "o-drink"){ $("#o-other-wrap").hidden = t.value !== "Other"; if(BLACK.has(t.value)) $("#o-milk").value = "No milk"; }
+});
+document.addEventListener("input", e => {
+  if(e.target.classList && e.target.classList.contains("re-price") && RE){ const t = [...document.querySelectorAll("#re-rows .re-price")].reduce((a, i) => { const p = parseMoney(i.value); return a + (Number.isFinite(p) ? p : 0); }, 0); const el = $("#re-total"); if(el) el.textContent = money(t); }
 });
 document.addEventListener("toggle", e => { const d = e.target; if(d.matches && d.matches("details.run")){ d.open ? S.openDetails.add(d.dataset.id) : S.openDetails.delete(d.dataset.id); } }, true);
 document.addEventListener("submit", async e => {
@@ -693,6 +846,14 @@ document.addEventListener("submit", async e => {
     catch(err){ S.linkError = err.code === "permission-denied" ? "That invite code isn't valid. Ask for a new invite link." : errMsg(err); schedule(); }
     busy(false);
   }
+  if(f.classList.contains("msgForm")){
+    const id = f.dataset.run, inp = f.querySelector("input"), text = inp.value.trim().slice(0, 200);
+    if(!text) return;
+    inp.value = ""; inp.blur();
+    if(!await write(() => setDoc(doc(collection(db, "runs", id, "messages")), {uid:S.uid, text, at:Date.now()}))) inp.value = text;
+  }
+  if(f.id === "runEditForm"){ busy(true); await saveRunEdit(); busy(false); }
+  if(f.id === "tallyForm"){ busy(true); await saveTally(f); busy(false); }
   if(f.id === "nameForm"){ const name = $("#me-name").value.trim().slice(0, 40); if(name) await write(() => updateDoc(memberRef(), {name}), "Name saved"); }
   if(f.id === "startForm"){
     const cafe = $("#st-cafe").value.trim().slice(0, 60), msg = $("#st-msg").value.trim().slice(0, 80);
@@ -709,13 +870,14 @@ document.addEventListener("submit", async e => {
     const i = parseInt(f.dataset.i), pick = f.querySelector('input[name="pick"]:checked')?.value, favs = favourites();
     let order;
     if(pick && pick !== "new") order = favs[parseInt(pick)];
-    else { order = readOrderForm(); if($("#o-save")?.checked){ const nf = [...favs, {...order, label:order.label || (favs.length ? "Order " + (favs.length + 1) : "My usual")}].slice(-12); await write(() => updateDoc(memberRef(), {favourites:nf})); } }
+    else { order = readOrderForm(); if(!order) return; if($("#o-save")?.checked){ const nf = [...favs, {...order, label:order.label || (favs.length ? "Order " + (favs.length + 1) : "My usual")}].slice(-12); await write(() => updateDoc(memberRef(), {favourites:nf})); } }
     if(!order) return;
     D.cups[i] = {order:cleanOrder(order), forName:$("#c-for").value.trim().slice(0, 30)};
     cupsSheet();
   }
   if(f.id === "favForm"){
-    const o = readOrderForm(), favs = favourites(), i = f.dataset.i === "" ? -1 : parseInt(f.dataset.i);
+    const o = readOrderForm(); if(!o) return;
+    const favs = favourites(), i = f.dataset.i === "" ? -1 : parseInt(f.dataset.i);
     if(!o.label) o.label = i >= 0 ? (favs[i]?.label || "My usual") : (favs.length ? "Order " + (favs.length + 1) : "My usual");
     if(i >= 0) favs[i] = o; else favs.push(o);
     if(await write(() => updateDoc(memberRef(), {favourites:favs.slice(-12)}), "Saved")) closeSheet();

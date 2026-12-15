@@ -162,3 +162,22 @@ legend{font-size:14px;font-weight:600;padding:0;margin-bottom:6px}
 body.locked .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top))}
 .empty{text-align:center;color:var(--muted);padding:12px 0;font-size:15px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* v3: prices, run editor, tally corrections */
+.total{display:flex;justify-content:space-between;align-items:baseline;font-weight:700;font-family:var(--mono);border-top:2px solid var(--line);padding-top:8px}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+@media (max-width:400px){.grid3{grid-template-columns:1fr 1fr}}
+.re-row{display:grid;grid-template-columns:1fr 92px auto;grid-template-areas:"who price del" "what what what" "for for for";gap:6px;padding:10px;border:1px solid var(--line);border-radius:var(--r);background:var(--surface)}
+.re-row .re-uid{grid-area:who}.re-row .re-price{grid-area:price;font-family:var(--mono)}.re-row .re-del{grid-area:del}
+.re-row .re-what{grid-area:what}.re-row .re-for{grid-area:for}
+.re-row select,.re-row input{width:100%;min-width:0}
+.linkbtn{display:inline-flex;align-items:center;gap:8px;background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer;text-align:left}
+.linkbtn span:not(.pill){text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+
+/* v4: messages on a run */
+.thread{display:flex;flex-direction:column;gap:8px;border-top:1px dashed var(--line);padding-top:10px}
+.msg{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:start}
+.msg-text{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:6px 10px;font-size:15px;overflow-wrap:anywhere}
+.mine-msg .msg-text{background:var(--accent-soft);border-color:transparent}
+.msgForm{display:flex;gap:8px}
+.msgForm input{flex:1;min-width:0}

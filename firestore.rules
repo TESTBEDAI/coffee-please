@@ -52,26 +52,71 @@ service cloud.firestore {
     }
 
     // Coffee runs. The person buying starts one, then records or cancels it.
+    // Runs made without the app can be added afterwards, and finished runs can be corrected.
     match /runs/{runId} {
+      function d() { return request.resource.data; }
+      function validOrders(o) { return o is list && o.size() <= 60; }
+      function validWhen(t) { return t is number && t > 0 && t <= request.time.toMillis() + 86400000; }
+      function isMemberId(u) { return u is string && exists(/databases/$(database)/documents/members/$(u)); }
+      function isLiveRunStart() {
+        return d().keys().hasOnly(['by', 'cafe', 'msg', 'status', 'createdAt', 'closesAt', 'invited', 'reminded'])
+          && (!('msg' in d()) || (d().msg is string && d().msg.size() <= 80))
+          && d().by == me()
+          && d().status == 'open'
+          && d().reminded == false
+          && d().cafe is string && d().cafe.size() <= 60
+          && d().invited is list && d().invited.size() <= 60
+          && d().createdAt is number
+          && d().closesAt is number
+          && d().closesAt > d().createdAt
+          && d().closesAt <= d().createdAt + 3600000;
+      }
+      function isPastRunAdded() {
+        return d().keys().hasOnly(['by', 'cafe', 'status', 'createdAt', 'completedAt', 'orders', 'manual', 'recordedBy', 'invited', 'reminded'])
+          && d().manual == true && d().recordedBy == me()
+          && d().status == 'done' && d().reminded == true
+          && isMemberId(d().by)
+          && d().cafe is string && d().cafe.size() <= 60
+          && d().invited is list && d().invited.size() == 0
+          && validWhen(d().createdAt) && validWhen(d().completedAt)
+          && validOrders(d().orders) && d().orders.size() > 0;
+      }
+      function isLiveRunClosed() {
+        return resource.data.by == me()
+          && resource.data.status == 'open'
+          && d().status in ['done', 'cancelled']
+          && d().diff(resource.data).affectedKeys().hasOnly(['status', 'orders', 'completedAt'])
+          && (!('orders' in d()) || validOrders(d().orders));
+      }
+      function isFinishedRunEdited() {
+        return resource.data.status == 'done'
+          && d().status == 'done'
+          && d().diff(resource.data).affectedKeys().hasOnly(['by', 'cafe', 'completedAt', 'orders', 'editedBy', 'editedAt'])
+          && d().editedBy == me() && d().editedAt is number
+          && isMemberId(d().by)
+          && d().cafe is string && d().cafe.size() <= 60
+          && validWhen(d().completedAt)
+          && validOrders(d().orders) && d().orders.size() > 0;
+      }
       allow read: if isMember();
-      allow create: if isMember()
-        && request.resource.data.keys().hasOnly(['by', 'cafe', 'msg', 'status', 'createdAt', 'closesAt', 'invited', 'reminded'])
-        && (!('msg' in request.resource.data) || (request.resource.data.msg is string && request.resource.data.msg.size() <= 80))
-        && request.resource.data.by == me()
-        && request.resource.data.status == 'open'
-        && request.resource.data.reminded == false
-        && request.resource.data.cafe is string && request.resource.data.cafe.size() <= 60
-        && request.resource.data.invited is list && request.resource.data.invited.size() <= 60
-        && request.resource.data.createdAt is number
-        && request.resource.data.closesAt is number
-        && request.resource.data.closesAt > request.resource.data.createdAt
-        && request.resource.data.closesAt <= request.resource.data.createdAt + 3600000;
-      allow update: if isMember()
-        && resource.data.by == me()
-        && resource.data.status == 'open'
-        && request.resource.data.status in ['done', 'cancelled']
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'orders', 'completedAt']);
+      allow create: if isMember() && (isLiveRunStart() || isPastRunAdded());
+      allow update: if isMember() && (isLiveRunClosed() || isFinishedRunEdited());
       allow delete: if isOwner();
+
+      // Messages on a run: the buyer and the people they asked can post while it's open, and delete their own.
+      match /messages/{msgId} {
+        function runNow() { return get(/databases/$(database)/documents/runs/$(runId)).data; }
+        allow read: if isMember();
+        allow create: if isMember()
+          && runNow().status == 'open'
+          && (runNow().by == me() || me() in runNow().invited)
+          && request.resource.data.keys().hasOnly(['uid', 'text', 'at'])
+          && request.resource.data.uid == me()
+          && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 200
+          && request.resource.data.at is number;
+        allow update: if false;
+        allow delete: if isMember() && resource.data.uid == me();
+      }
 
       // Answers: each person writes only their own, and only while the run is open.
       match /answers/{uid} {
@@ -85,6 +130,20 @@ service cloud.firestore {
           && (!('cups' in request.resource.data) || (request.resource.data.cups is list && request.resource.data.cups.size() <= 10));
         allow delete: if isMember() && me() == uid && run().status == 'open';
       }
+    }
+
+    // Corrections to the tally. Anyone on the team can add or undo one; each records who made it.
+    match /adjustments/{id} {
+      allow read: if isMember();
+      allow create: if isMember()
+        && request.resource.data.keys().hasOnly(['uid', 'shouts', 'given', 'received', 'givenC', 'receivedC', 'note', 'by', 'at'])
+        && request.resource.data.uid is string
+        && request.resource.data.shouts is int && request.resource.data.given is int && request.resource.data.received is int
+        && request.resource.data.givenC is int && request.resource.data.receivedC is int
+        && request.resource.data.note is string && request.resource.data.note.size() <= 80
+        && request.resource.data.by == me() && request.resource.data.at is number;
+      allow update: if false;
+      allow delete: if isMember();
     }
 
     // This person's devices for alerts. Private to them; the alert function reads them with admin access.
